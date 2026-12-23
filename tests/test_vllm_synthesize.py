@@ -54,3 +54,10 @@ def test_generates_in_chunks_with_a_single_bos_token(vllm_synthesize, tokenizer)
     records = [json.loads(line) for line in out.getvalue().splitlines()]
     assert [(r["input persona"], r["synthesized text"]) for r in records] == [(str(i), f"t{i}") for i in range(5)]
     assert list(records[0]) == ["prompt", "input persona", "finish_reason", "synthesized text"]
+
+
+def test_llama_end_of_turn_token_stops_generation(vllm_synthesize, tokenizer, monkeypatch):
+    monkeypatch.setattr(vllm_synthesize, "SamplingParams", SimpleNamespace)
+    assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids is None
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<|eot_id|>"]})
+    assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids == [tokenizer.convert_tokens_to_ids("<|eot_id|>")]

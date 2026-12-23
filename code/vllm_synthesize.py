@@ -23,6 +23,14 @@ def request_input_format(user_prompt, tokenizer):
     return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
 
+def build_sampling_params(tokenizer):
+    # Llama 3 ends its turns with <|eot_id|>. A stop string would never match it,
+    # because vLLM removes special tokens from the text before looking for it.
+    eot_id = tokenizer.get_vocab().get("<|eot_id|>")
+    stop_token_ids = None if eot_id is None else [eot_id]
+    return SamplingParams(temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop_token_ids=stop_token_ids)
+
+
 def synthesize(llm, tokenizer, sampling_params, items, out, chunk_size=CHUNK_SIZE):
     for start in range(0, len(items), chunk_size):
         chunk = items[start:start + chunk_size]
@@ -48,13 +56,12 @@ def main(args):
     print(f"Sample 0: {items[0]['prompt']}")
 
     llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
-    sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop=["<|eot_id|>"])
 
     out, done = open_output(args.output_path, args.resume, key="prompt")
     with out:
         items = skip_done(items, done, key="prompt")
         print(f"Loaded {len(items)} entries to process...\n\n")
-        synthesize(llm, tokenizer, sampling_params, items, out)
+        synthesize(llm, tokenizer, build_sampling_params(tokenizer), items, out)
 
     print(f"Outputted the results to: {args.output_path}")
 

@@ -1,5 +1,6 @@
 import io
 import json
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -109,6 +110,25 @@ def test_fatal_errors_stop_the_run_but_keep_finished_results(api, status, code):
     assert prompts[:5] == ["p0", "p1", "p2", "p3", "p4"] and "p5" not in prompts
     assert len(prompts) == len(api.prompts) - 1  # every paid result is saved
     assert len(api.prompts) < 30
+
+
+def test_ctrl_c_keeps_the_results_of_running_requests(api):
+    main_thread = threading.main_thread().ident
+
+    def reply(prompt):
+        if prompt == "p20":
+            signal.pthread_kill(main_thread, signal.SIGINT)
+        time.sleep(0.1)
+        return 200, completion("ok")
+
+    api.reply = reply
+    out = io.StringIO()
+    items = [{"user_prompt": f"p{i}"} for i in range(500)]
+    with pytest.raises(KeyboardInterrupt):
+        openai_synthesize.synthesize(api.client(), "m", items, out, 4)
+    saved = [json.loads(line)["user_prompt"] for line in out.getvalue().splitlines()]
+    assert sorted(saved) == sorted(api.prompts)  # every paid result is saved, once
+    assert len(saved) < 40
 
 
 def test_main_resumes_after_a_failure(api, monkeypatch, tmp_path):

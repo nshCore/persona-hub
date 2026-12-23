@@ -32,6 +32,16 @@ def test_load_personas(monkeypatch, sample_size, expected):
     assert utils.load_personas(sample_size) == expected
 
 
+@pytest.mark.parametrize("script", ["demo_openai_synthesize.sh", "demo_vllm_synthesize.sh"])
+def test_demo_scripts_pass_on_extra_options(tmp_path, script):
+    fake_python = tmp_path / "python"
+    fake_python.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+    fake_python.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    result = subprocess.run(["bash", ROOT / script, "--resume", "a b"], env=env, check=True, capture_output=True, text=True)
+    assert result.stdout.splitlines()[-2:] == ["--resume", "a b"]
+
+
 def test_negative_sample_size_is_rejected():
     with pytest.raises(SystemExit):
         utils.build_parser().parse_args(["--template", "math", "--output_path", "x", "--sample_size", "-1"])

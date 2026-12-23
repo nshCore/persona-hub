@@ -43,8 +43,9 @@ def get_response(client, model, user_prompt):
 def synthesize(client, model, items, out, num_workers):
     """Write one record per item, in order, and return how many got no output.
 
-    If a request fails for good, no new ones are started, the results of those
-    already running are saved, and the error is raised.
+    If a request fails for good or the run is interrupted with Ctrl-C, no new
+    requests are started, the results of those already running are saved, and
+    the error is raised.
     """
     skipped = 0
     failure = None
@@ -52,14 +53,17 @@ def synthesize(client, model, items, out, num_workers):
 
     def finish_oldest():
         nonlocal skipped, failure
-        item, future = pending.popleft()
+        item, future = pending[0]
         if failure is not None and future.cancel():
+            pending.popleft()
             return
         try:
             text, finish_reason = future.result()
         except Exception as error:
+            pending.popleft()
             failure = failure or error
             return
+        pending.popleft()
         progress.update()
         if text:
             write_record(out, {**item, "finish_reason": finish_reason, "synthesized text": text})
@@ -67,12 +71,17 @@ def synthesize(client, model, items, out, num_workers):
             skipped += 1
 
     with ThreadPoolExecutor(num_workers) as pool, tqdm(total=len(items)) as progress:
-        for item in items:
-            pending.append((item, pool.submit(get_response, client, model, item["user_prompt"])))
-            if len(pending) >= 2 * num_workers:
+        try:
+            for item in items:
+                pending.append((item, pool.submit(get_response, client, model, item["user_prompt"])))
+                if len(pending) >= 2 * num_workers:
+                    finish_oldest()
+                if failure is not None:
+                    break
+            while pending and failure is None:
                 finish_oldest()
-            if failure is not None:
-                break
+        except KeyboardInterrupt as interrupt:
+            failure = interrupt
         while pending:
             finish_oldest()
 
@@ -98,7 +107,7 @@ def main(args):
             print(f"Resuming with {len(items)} personas left")
         try:
             skipped = synthesize(client, args.model, items, out, args.num_workers)
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             print(f"Stopped early. Finished results are in {args.output_path}; rerun with --resume to continue.", file=sys.stderr)
             raise
 
