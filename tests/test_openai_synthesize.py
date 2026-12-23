@@ -83,6 +83,8 @@ def test_runs_concurrently_and_keeps_the_input_order(api):
     skipped, out = run(api, [f"p{i}" for i in range(12)])
     assert skipped == 0
     assert texts(out) == [f"P{i}" for i in range(12)]
+    assert json.loads(out.getvalue().splitlines()[0]) == {
+        "user_prompt": "p0", "input persona": "p0", "finish_reason": "stop", "synthesized text": "P0"}
 
 
 def test_transient_errors_are_retried(api):

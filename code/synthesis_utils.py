@@ -43,6 +43,11 @@ def build_parser():
     return parser
 
 
+def fill_template(template, persona):
+    # Unlike str.format, this allows other braces (e.g. JSON examples) in templates.
+    return template.replace("{persona}", persona)
+
+
 def load_personas(sample_size):
     """Return the first `sample_size` personas, or all of them if it is 0."""
     dataset = load_dataset("proj-persona/PersonaHub", data_files="persona.jsonl")['train']

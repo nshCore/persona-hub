@@ -5,6 +5,7 @@ from synthesis_utils import (
     SYSTEM_PROMPT,
     TEMPLATES,
     build_parser,
+    fill_template,
     load_personas,
     open_output,
     positive_int,
@@ -41,7 +42,7 @@ def main(args):
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     items = [
-        {"prompt": request_input_format(template.format(persona=persona), tokenizer), "input persona": persona}
+        {"prompt": request_input_format(fill_template(template, persona), tokenizer), "input persona": persona}
         for persona in personas
     ]
     print(f"Sample 0: {items[0]['prompt']}")

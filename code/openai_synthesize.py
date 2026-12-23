@@ -9,6 +9,7 @@ from synthesis_utils import (
     SYSTEM_PROMPT,
     TEMPLATES,
     build_parser,
+    fill_template,
     load_personas,
     open_output,
     positive_int,
@@ -21,7 +22,7 @@ REJECTED_PROMPT_CODES = {"content_filter", "content_policy_violation", "invalid_
 
 
 def get_response(client, model, user_prompt):
-    """Return the generated text, or None if the model declined this prompt."""
+    """Return the generated text and finish reason; the text is None if the prompt was declined."""
     try:
         completion = client.chat.completions.create(
             model=model,
@@ -33,9 +34,10 @@ def get_response(client, model, user_prompt):
         )
     except BadRequestError as error:
         if error.code in REJECTED_PROMPT_CODES:
-            return None
+            return None, error.code
         raise
-    return completion.choices[0].message.content
+    choice = completion.choices[0]
+    return choice.message.content, choice.finish_reason
 
 
 def synthesize(client, model, items, out, num_workers):
@@ -54,13 +56,13 @@ def synthesize(client, model, items, out, num_workers):
         if failure is not None and future.cancel():
             return
         try:
-            text = future.result()
+            text, finish_reason = future.result()
         except Exception as error:
             failure = failure or error
             return
         progress.update()
         if text:
-            write_record(out, {**item, "synthesized text": text})
+            write_record(out, {**item, "finish_reason": finish_reason, "synthesized text": text})
         else:
             skipped += 1
 
@@ -87,7 +89,7 @@ def main(args):
 
     personas = load_personas(args.sample_size)
     print(f"Total number of input personas: {len(personas)}")
-    items = [{"user_prompt": template.format(persona=persona), "input persona": persona} for persona in personas]
+    items = [{"user_prompt": fill_template(template, persona), "input persona": persona} for persona in personas]
 
     out, done = open_output(args.output_path, args.resume, key="user_prompt")
     with out:

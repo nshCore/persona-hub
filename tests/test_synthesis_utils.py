@@ -12,13 +12,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_repo_root_on_path_does_not_shadow_stdlib_code_module():
-    # pdb needs the standard library's `code` module, and torch imports pdb.
-    subprocess.run([sys.executable, "-c", "import pdb"], cwd=ROOT, env={"PYTHONPATH": str(ROOT)}, check=True)
+    # On Python 3.13, a shadowed `code` module makes `import pdb` fail, and some torch versions import pdb.
+    subprocess.run([sys.executable, "-c", "import code, pdb; code.InteractiveConsole"], cwd=ROOT, env={"PYTHONPATH": str(ROOT)}, check=True)
 
 
 @pytest.mark.parametrize("name", utils.TEMPLATES)
 def test_templates_insert_the_persona_verbatim(name):
-    assert "A {curly} persona" in utils.TEMPLATES[name].format(persona="A {curly} persona")
+    assert "A {curly} persona" in utils.fill_template(utils.TEMPLATES[name], "A {curly} persona")
+
+
+def test_templates_may_contain_other_braces():
+    assert utils.fill_template('{persona}: reply as {"name": "x"}', "Al") == 'Al: reply as {"name": "x"}'
 
 
 @pytest.mark.parametrize("sample_size, expected", [(0, ["a", "b", "c"]), (2, ["a", "b"]), (99, ["a", "b", "c"])])
