@@ -43,11 +43,11 @@ class FakeLLM:
 
 
 def test_generates_in_chunks_with_a_single_bos_token(vllm_synthesize, tokenizer):
-    items = [{"prompt": vllm_synthesize.request_input_format(f"hi {i}", tokenizer), "input persona": str(i)} for i in range(5)]
-    assert tokenizer(items[0]["prompt"])["input_ids"].count(0) == 2  # what passing plain text would do
+    text = tokenizer.apply_chat_template(vllm_synthesize.build_messages("hi"), tokenize=False)
+    assert tokenizer(text)["input_ids"].count(0) == 2  # what passing plain text would do
 
     llm, out = FakeLLM(), io.StringIO()
-    vllm_synthesize.synthesize(llm, tokenizer, None, items, out, chunk_size=2)
+    vllm_synthesize.synthesize(llm, tokenizer, None, "hi {persona}", [str(i) for i in range(5)], out, chunk_size=2)
 
     assert [len(call) for call in llm.calls] == [2, 2, 1]
     assert all(prompt["prompt_token_ids"].count(0) == 1 for call in llm.calls for prompt in call)
@@ -83,3 +83,27 @@ def test_llama_end_of_turn_token_stops_generation(vllm_synthesize, tokenizer, mo
     assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids is None
     tokenizer.add_special_tokens({"additional_special_tokens": ["<|eot_id|>"]})
     assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids == [tokenizer.convert_tokens_to_ids("<|eot_id|>")]
+
+
+def test_token_ids_come_from_the_chat_template_not_from_its_text(vllm_synthesize):
+    # Mistral's tokenizer class treats control tokens in text as ordinary characters.
+    class MistralLikeTokenizer:
+        def apply_chat_template(self, messages, tokenize=True, **options):
+            return [[1, 3, 4] if tokenize else "<s>[INST]" for _ in messages]
+
+    llm = FakeLLM()
+    vllm_synthesize.synthesize(llm, MistralLikeTokenizer(), None, "{persona}", ["a"], io.StringIO())
+    assert llm.calls == [[{"prompt_token_ids": [1, 3, 4]}]]
+
+
+def test_a_rejected_system_message_does_not_cost_the_old_results(vllm_synthesize, tokenizer, monkeypatch, tmp_path):
+    path = tmp_path / "out.jsonl"
+    path.write_text("old")
+    tokenizer.chat_template = "{{ raise_exception('System role not supported') }}"
+    monkeypatch.setattr(vllm_synthesize, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda path: tokenizer))
+    monkeypatch.setattr(vllm_synthesize, "load_personas", lambda size: ["a"])
+    args = vllm_synthesize.build_parser().parse_args(["--template", "math", "--output_path", str(path), "--overwrite"])
+    args.model_path = "m"
+    with pytest.raises(Exception, match="System role not supported"):
+        vllm_synthesize.main(args)
+    assert path.read_text() == "old"
