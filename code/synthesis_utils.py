@@ -4,6 +4,11 @@ import json
 import os
 from collections import Counter
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 from datasets import load_dataset
 
 from prompt_templates import instruction_template, knowledge_template, math_template, npc_template
@@ -59,6 +64,18 @@ def load_personas(sample_size):
     return [persona.strip() for persona in dataset['persona']]
 
 
+def lock_output(out, path):
+    """Exit if another run is writing to the file; the lock ends when the file is closed."""
+    if fcntl is None:
+        return
+    try:
+        fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"Another run is still writing to {path}. Wait for it to finish or stop it first.") from None
+    except OSError:
+        pass  # Some network file systems do not support locks.
+
+
 def open_output(path, args, prompt_field):
     """Open the output file and count how often each persona is already in it.
 
@@ -70,13 +87,25 @@ def open_output(path, args, prompt_field):
     # Line buffering keeps every finished record if the run is interrupted. Models
     # can return half of an emoji, which UTF-8 rejects; it is written as a JSON escape.
     options = {"encoding": "utf-8", "errors": "backslashreplace", "buffering": 1}
-    has_results = os.path.exists(path) and os.path.getsize(path) > 0
-    if not has_results or args.overwrite:
-        return open(path, "a", **options), done
-    if not args.resume:
-        raise SystemExit(f"{path} already has results. Use --resume to continue that run or --overwrite to discard them.")
+    out = open(path, "a", **options)
+    try:
+        # Nothing may be read or removed before the lock is held.
+        lock_output(out, path)
+        if os.path.getsize(path) > 0 and not args.overwrite:
+            if args.resume:
+                done = read_done(path, args.template, prompt_field, out)
+            else:
+                raise SystemExit(f"{path} already has results. Use --resume to continue that run or --overwrite to discard them.")
+    except BaseException:
+        out.close()
+        raise
+    return out, done
 
-    template = TEMPLATES[args.template]
+
+def read_done(path, template_name, prompt_field, out):
+    """Count the personas in the file and repair its end if a write was interrupted."""
+    done = Counter()
+    template = TEMPLATES[template_name]
     record_start = f'{{"{prompt_field}": '.encode()
     valid_bytes = 0
     terminated = True
@@ -88,21 +117,21 @@ def open_output(path, args, prompt_field):
                 # Chat templates may trim the prompt or add e.g. the current date around it.
                 same_template = fill_template(template, persona).strip() in prompt
             except (ValueError, KeyError, TypeError) as error:
-                is_json = not isinstance(error, ValueError)
-                interrupted_write = not is_json and not line.endswith(b"\n") and (line.startswith(record_start) or record_start.startswith(line))
-                if interrupted_write:
+                # Only invalid JSON that begins like a record can be an interrupted write. A line
+                # shorter than that beginning proves nothing unless real records precede it.
+                begins_like_record = line.startswith(record_start) or (number > 1 and record_start.startswith(line))
+                if isinstance(error, ValueError) and not line.endswith(b"\n") and begins_like_record:
                     break
                 raise SystemExit(f"Cannot resume: line {number} of {path} is not a record written by this script") from error
             if not same_template:
-                raise SystemExit(f"Cannot resume: line {number} of {path} was not made with the '{args.template}' template")
+                raise SystemExit(f"Cannot resume: line {number} of {path} was not made with the '{template_name}' template")
             done[persona] += 1
             valid_bytes += len(line)
             terminated = line.endswith(b"\n")
     os.truncate(path, valid_bytes)
-    out = open(path, "a", **options)
     if not terminated:
         out.write("\n")
-    return out, done
+    return done
 
 
 def skip_done(personas, done):

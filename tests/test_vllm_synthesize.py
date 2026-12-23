@@ -56,17 +56,13 @@ class FakeLLM:
         return outputs + [SimpleNamespace(request_id=request_id, finished=True, outputs=[SimpleNamespace(text=f"t{number}", finish_reason="stop")])]
 
 
-def make_items(vllm_synthesize, tokenizer, count):
-    return [{"prompt": vllm_synthesize.request_input_format(f"hi {i}", tokenizer), "input persona": str(i)} for i in range(1, count + 1)]
-
-
 def test_each_result_is_saved_with_its_own_persona_and_a_single_bos_token(vllm_synthesize, tokenizer, monkeypatch):
     monkeypatch.setattr(vllm_synthesize, "TOKENIZE_BATCH_SIZE", 2)
-    items = make_items(vllm_synthesize, tokenizer, 9)
-    assert tokenizer(items[0]["prompt"])["input_ids"].count(0) == 2  # what passing plain text would do
+    text = tokenizer.apply_chat_template(vllm_synthesize.build_messages("hi"), tokenize=False)
+    assert tokenizer(text)["input_ids"].count(0) == 2  # what passing plain text would do
 
     llm, out = FakeLLM(), io.StringIO()
-    vllm_synthesize.synthesize(llm, tokenizer, None, items, out, queue_size=4)
+    vllm_synthesize.synthesize(llm, tokenizer, None, "hi {persona}", [str(i) for i in range(1, 10)], out, queue_size=4)
 
     assert llm.longest_queue in (4, 5)  # topped up in batches of 2
     assert len(llm.requests) == 9 and all(ids.count(0) == 1 for ids in llm.requests)
@@ -84,7 +80,7 @@ def test_finished_results_are_saved_when_the_run_is_interrupted(vllm_synthesize,
 
     out = io.StringIO()
     with pytest.raises(KeyboardInterrupt):
-        vllm_synthesize.synthesize(InterruptedLLM(), tokenizer, None, make_items(vllm_synthesize, tokenizer, 5), out)
+        vllm_synthesize.synthesize(InterruptedLLM(), tokenizer, None, "{persona}", ["a", "b", "c", "d", "e"], out)
     assert len(out.getvalue().splitlines()) == 3
 
 
@@ -132,3 +128,30 @@ def test_existing_results_are_reported_before_the_model_is_loaded(run_main):
     run_main(FakeLLM, ["a"])
     with pytest.raises(SystemExit, match="--resume"):
         run_main(fail_to_load, ["a"])
+
+
+def test_a_rejected_system_message_does_not_cost_the_old_results(run_main, tokenizer, tmp_path):
+    run_main(FakeLLM, ["a"])
+    old = (tmp_path / "out.jsonl").read_text()
+    tokenizer.chat_template = "{{ raise_exception('System role not supported') }}"
+    with pytest.raises(Exception, match="System role not supported"):
+        run_main(fail_to_load, ["b"], "--overwrite")
+    assert (tmp_path / "out.jsonl").read_text() == old
+
+
+def test_token_ids_come_from_the_chat_template_not_from_its_text(vllm_synthesize):
+    # Mistral's tokenizer class treats control tokens in text as ordinary characters.
+    class MistralLikeTokenizer:
+        def apply_chat_template(self, messages, tokenize=True, **options):
+            return [[1, 3, 4] if tokenize else "<s>[INST]" for _ in messages]
+
+    llm = FakeLLM()
+    vllm_synthesize.synthesize(llm, MistralLikeTokenizer(), None, "{persona}", ["a"], io.StringIO())
+    assert llm.requests == [[1, 3, 4]]
+
+
+def test_llama_end_of_turn_token_stops_generation(vllm_synthesize, tokenizer, monkeypatch):
+    monkeypatch.setattr(vllm_synthesize, "SamplingParams", SimpleNamespace)
+    assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids is None
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<|eot_id|>"]})
+    assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids == [tokenizer.convert_tokens_to_ids("<|eot_id|>")]

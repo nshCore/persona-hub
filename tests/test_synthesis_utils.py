@@ -32,6 +32,16 @@ def test_load_personas(monkeypatch, sample_size, expected):
     assert utils.load_personas(sample_size) == expected
 
 
+@pytest.mark.parametrize("script", ["demo_openai_synthesize.sh", "demo_vllm_synthesize.sh"])
+def test_demo_scripts_pass_on_extra_options(tmp_path, script):
+    fake_python = tmp_path / "python"
+    fake_python.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+    fake_python.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    result = subprocess.run(["bash", ROOT / script, "--resume", "a b"], env=env, check=True, capture_output=True, text=True)
+    assert result.stdout.splitlines()[-2:] == ["--resume", "a b"]
+
+
 def test_negative_sample_size_is_rejected():
     with pytest.raises(SystemExit):
         utils.build_parser().parse_args(["--template", "math", "--output_path", "x", "--sample_size", "-1"])
@@ -91,6 +101,7 @@ def test_resume_keeps_a_complete_last_record_without_newline(tmp_path):
     record("a") + "\nnot json\n",
     '{"some": "other file"}',  # valid JSON without a final newline
     '{"user_prompt": "a", "completion": "b"}',
+    "{",
     "not json",
     record("a", template="npc") + "\n",
 ])
@@ -100,6 +111,19 @@ def test_resume_refuses_other_files_without_changing_them(tmp_path, content):
     with pytest.raises(SystemExit, match="Cannot resume: line"):
         open_output(path, "--resume")
     assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("flag", ["--resume", "--overwrite"])
+def test_a_file_in_use_by_another_run_is_left_alone(tmp_path, flag):
+    path = tmp_path / "out.jsonl"
+    first, _ = open_output(path)
+    with first:
+        first.write(record("a") + "\n")
+        with pytest.raises(SystemExit, match="Another run"):
+            open_output(path, flag)
+        first.write(record("b") + "\n")
+    assert personas(path) == ["a", "b"]
+    open_output(path, "--resume")[0].close()  # the lock ends with the run
 
 
 def test_half_an_emoji_is_saved(tmp_path):

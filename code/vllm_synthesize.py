@@ -1,3 +1,4 @@
+from contextlib import suppress
 from itertools import count, islice
 
 from tqdm import tqdm
@@ -24,39 +25,52 @@ QUEUE_SIZE = 4096
 TOKENIZE_BATCH_SIZE = 256
 
 
-def request_input_format(user_prompt, tokenizer):
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}]
-    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+def build_messages(user_prompt):
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}]
 
 
-def synthesize(llm, tokenizer, sampling_params, items, out, total=None, queue_size=QUEUE_SIZE):
-    """Keep vLLM's queue filled and write one record per item as soon as it finishes.
+def build_sampling_params(tokenizer):
+    # Llama 3 ends its turns with <|eot_id|>. A stop string would not match it,
+    # because vLLM removes special tokens from the text before looking for it.
+    eot_id = tokenizer.get_vocab().get("<|eot_id|>")
+    return SamplingParams(
+        temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop_token_ids=None if eot_id is None else [eot_id],
+        output_kind=RequestOutputKind.FINAL_ONLY,
+    )
+
+
+def synthesize(llm, tokenizer, sampling_params, template, personas, out, queue_size=QUEUE_SIZE):
+    """Keep vLLM's queue filled and write one record per persona as soon as it finishes.
 
     LLM.generate() returns only when all its prompts are done. Calling it in
     chunks leaves the GPUs partly idle at the end of each chunk, and an
     interrupted run loses the results of the current one.
     """
     engine = llm.llm_engine
-    items = iter(items)
+    # Prompts are built on demand: 200k filled npc prompts take several GB.
+    waiting = iter(personas)
     request_ids = map(str, count())
     running = {}
-    with tqdm(total=total) as progress:
+    with tqdm(total=len(personas)) as progress:
         while True:
-            while len(running) < queue_size and (batch := list(islice(items, TOKENIZE_BATCH_SIZE))):
-                # The chat template already adds the special tokens. Passing the text to
-                # vLLM would add them again and give e.g. Llama 3 two BOS tokens.
-                token_ids = tokenizer([item["prompt"] for item in batch], add_special_tokens=False)["input_ids"]
-                for item, ids in zip(batch, token_ids, strict=True):
+            while len(running) < queue_size and (batch := list(islice(waiting, TOKENIZE_BATCH_SIZE))):
+                messages = [build_messages(fill_template(template, persona)) for persona in batch]
+                prompts = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                # The rendered text is only for the record. Tokenizing it could add a second BOS token
+                # (Llama 3) or split control tokens such as [INST] into plain text (Mistral).
+                token_ids = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)
+                for persona, prompt, ids in zip(batch, prompts, token_ids, strict=True):
                     request_id = next(request_ids)
                     engine.add_request(request_id, {"prompt_token_ids": ids}, sampling_params)
-                    running[request_id] = item
+                    running[request_id] = {"prompt": prompt, "input persona": persona}
             if not running:
                 return
             for output in engine.step():
                 if output.finished:
                     completion = output.outputs[0]
                     write_record(out, {**running.pop(output.request_id), "finish_reason": completion.finish_reason, "synthesized text": completion.text})
-                    progress.update()
+                    with suppress(OSError):  # the terminal may be gone
+                        progress.update()
 
 
 def main(args):
@@ -72,20 +86,12 @@ def main(args):
         personas = skip_done(personas, done)
         print(f"Loaded {len(personas)} entries to process...\n\n")
         if personas:
-            # Built on demand: 200k filled npc prompts take several GB.
-            items = (
-                {"prompt": request_input_format(fill_template(template, persona), tokenizer), "input persona": persona}
-                for persona in personas
-            )
-            print(f"Sample 0: {request_input_format(fill_template(template, personas[0]), tokenizer)}")
+            sample = build_messages(fill_template(template, personas[0]))
+            print(f"Sample 0: {tokenizer.apply_chat_template(sample, tokenize=False, add_generation_prompt=True)}")
             llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
             if args.overwrite:
                 out.truncate(0)
-            sampling_params = SamplingParams(
-                temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop=["<|eot_id|>"],
-                output_kind=RequestOutputKind.FINAL_ONLY,
-            )
-            synthesize(llm, tokenizer, sampling_params, items, out, len(personas))
+            synthesize(llm, tokenizer, build_sampling_params(tokenizer), template, personas, out)
 
     print(f"Outputted the results to: {args.output_path}")
 

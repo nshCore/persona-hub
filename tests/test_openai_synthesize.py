@@ -44,7 +44,7 @@ class Api:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def client(self, max_retries=2):
+    def client(self, max_retries=0):
         return openai.OpenAI(api_key="test", base_url=f"http://127.0.0.1:{self.server.server_port}", max_retries=max_retries)
 
 
@@ -115,10 +115,14 @@ def test_transient_errors_are_retried(api):
 
 
 def test_declined_prompts_are_skipped_and_counted(api):
-    replies = {"bad": (400, error("invalid_prompt")), "empty": (200, completion(None))}
+    replies = {
+        "bad": (400, error("invalid_prompt")),
+        "empty": (200, completion(None)),
+        "malformed": (200, {**completion(""), "choices": []}),
+    }
     api.reply = lambda prompt: replies.get(prompt, (200, completion("ok")))
-    skipped, out = run(api, ["a", "bad", "empty", "b"])
-    assert (skipped, texts(out)) == (2, ["ok", "ok"])
+    skipped, out = run(api, ["a", "bad", "empty", "malformed", "b"])
+    assert (skipped, texts(out)) == (3, ["ok", "ok"])
 
 
 @pytest.mark.parametrize("status, code", [(401, "invalid_api_key"), (400, "unsupported_value"), (429, "insufficient_quota")])
@@ -205,6 +209,48 @@ def test_a_second_interrupt_quits_immediately(start):
         pass
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=5) == -signal.SIGTERM
+
+
+def test_interrupting_ends_the_wait_between_retries(api, start):
+    process = start(subprocess.PIPE)
+    api.reply = lambda prompt: (503, error("overloaded"))
+    while len(api.prompts) < 50 and process.poll() is None:
+        time.sleep(0.01)
+    process.send_signal(signal.SIGTERM)  # by now, the waits are 3 seconds or longer
+    begin = time.monotonic()
+    _, stderr = process.communicate(timeout=20)
+    assert time.monotonic() - begin < 2
+    assert process.returncode == 1 and "--resume" in stderr
+
+
+def test_a_run_without_any_text_is_stopped(api):
+    api.reply = lambda prompt: (200, completion(None))
+    items = ({"user_prompt": f"p{i}"} for i in range(1000))
+    with pytest.raises(RuntimeError, match="in a row had no text"):
+        openai_synthesize.synthesize(api.client(), "m", items, io.StringIO(), 4)
+    assert len(api.prompts) < openai_synthesize.MAX_EMPTY_IN_A_ROW + 10
+
+
+def test_a_failed_write_is_reported_and_later_results_are_still_written(api):
+    class FullOnce(io.StringIO):
+        failed = False
+
+        def write(self, text):
+            if not self.failed:
+                self.failed = True
+                raise OSError("disk full")
+            return super().write(text)
+
+    barrier = threading.Barrier(4, timeout=10)
+
+    def reply(prompt):
+        barrier.wait()
+        return 200, completion("ok")
+
+    api.reply, out = reply, FullOnce()
+    with pytest.raises(OSError, match="disk full"):
+        openai_synthesize.synthesize(api.client(), "m", [{"user_prompt": str(i)} for i in range(400)], out, 4)
+    assert len(texts(out)) == len(api.prompts) - 1
 
 
 def test_overwrite_discards_the_old_results(api, monkeypatch, tmp_path):
