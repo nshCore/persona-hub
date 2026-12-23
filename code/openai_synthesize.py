@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import signal
@@ -29,6 +30,7 @@ REJECTED_PROMPT_CODES = {"content_filter", "content_policy_violation", "invalid_
 # Retries wait up to 8 seconds each, or as long as the server asks, so they outlast an outage of a few minutes.
 MAX_RETRIES = 30
 # This many responses in a row without text point to a problem with the model or the settings.
+# Declined prompts do not count: --resume tries them again first, so many can follow each other.
 MAX_EMPTY_IN_A_ROW = 50
 
 
@@ -69,10 +71,13 @@ def get_response(client, model, user_prompt, stop):
                 return None, error.code
             if attempt >= MAX_RETRIES or not is_transient(error) or stop.wait(retry_delay(error, attempt)):
                 raise
-    if not completion.choices:
-        return None, "no_choices"
-    choice = completion.choices[0]
-    return choice.message.content, choice.finish_reason
+        except json.JSONDecodeError:  # an empty or cut-off body
+            return None, "malformed_response"
+    # Some OpenAI-compatible servers send an error or another unexpected body with status 200.
+    choices = getattr(completion, "choices", None)
+    if not choices or not choices[0].message:
+        return None, "malformed_response"
+    return choices[0].message.content, choices[0].finish_reason
 
 
 def synthesize(client, model, items, out, num_workers, total=None, stop=None):
@@ -103,7 +108,7 @@ def synthesize(client, model, items, out, num_workers, total=None, stop=None):
                         empty_in_a_row = 0
                     else:
                         skipped += 1
-                        empty_in_a_row += 1
+                        empty_in_a_row += finish_reason not in REJECTED_PROMPT_CODES
                         if empty_in_a_row >= MAX_EMPTY_IN_A_ROW:
                             raise RuntimeError(f"{empty_in_a_row} responses in a row had no text (last reason: {finish_reason})")
                 except Exception as error:
