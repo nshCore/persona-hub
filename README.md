@@ -53,7 +53,11 @@ or
 bash demo_vllm_synthesize.sh # using open-sourced models to synthesize data with PERSONA HUB
 ```
 
-Note that the data synthesis prompt templates we provide are for reference only. You can customize your desired prompts in `code/prompt_templates.py`.
+Results are saved as they are generated. If a run is interrupted, repeat the same command with `--resume` to process only the remaining personas; without it, an existing output file is overwritten. Use `--num_workers` (OpenAI) to set the number of concurrent requests and `--tensor_parallel_size` (vLLM) to match your number of GPUs.
+
+Note that the data synthesis prompt templates we provide are for reference only. You can customize your desired prompts in `code/prompt_templates.py` and register new ones in `TEMPLATES` in `code/synthesis_utils.py`.
+
+To run the tests, which need neither an API key nor a GPU: `pip install -r requirements.txt pytest && python -m pytest`
 
 ## Contact
 Please email `getao@global.tencent.com` or `dyu@global.tencent.com`

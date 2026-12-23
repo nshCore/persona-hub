@@ -1,80 +1,66 @@
-import argparse
 from transformers import AutoTokenizer
-import json
-from tqdm import tqdm
 from vllm import LLM, SamplingParams
-from datasets import load_dataset
-from code.prompt_templates import instruction_template, knowledge_template, npc_template, math_template
+
+from synthesis_utils import (
+    SYSTEM_PROMPT,
+    TEMPLATES,
+    build_parser,
+    fill_template,
+    load_personas,
+    open_output,
+    positive_int,
+    skip_done,
+    write_record,
+)
+
+MAX_TOKENS = 2048
+# Results are saved after each chunk, so an interrupted run loses at most one.
+CHUNK_SIZE = 10000
+
 
 def request_input_format(user_prompt, tokenizer):
-    system_prompt = "You are a helpful assistant."
-    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
-    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    return text
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}]
+    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+
+def synthesize(llm, tokenizer, sampling_params, items, out, chunk_size=CHUNK_SIZE):
+    for start in range(0, len(items), chunk_size):
+        chunk = items[start:start + chunk_size]
+        # The chat template already adds the special tokens. Passing the text to
+        # vLLM would add them again and give e.g. Llama 3 two BOS tokens.
+        token_ids = tokenizer([item["prompt"] for item in chunk], add_special_tokens=False)["input_ids"]
+        outputs = llm.generate([{"prompt_token_ids": ids} for ids in token_ids], sampling_params)
+        for item, output in zip(chunk, outputs, strict=True):
+            completion = output.outputs[0]
+            write_record(out, {**item, "finish_reason": completion.finish_reason, "synthesized text": completion.text})
+
 
 def main(args):
-    # Load the appropriate template
-    if args.template == "instruction":
-        template = instruction_template
-    elif args.template == "knowledge":
-        template = knowledge_template
-    elif args.template == "npc":
-        template = npc_template
-    elif args.template == "math":
-        template = math_template
-    else:
-        raise ValueError("Invalid template type. Choose from 'instruction', 'knowledge', 'math' or 'npc'.")
+    template = TEMPLATES[args.template]
+    personas = load_personas(args.sample_size)
+    print(f"Total number of input personas: {len(personas)}")
 
-    # Load the dataset
-    persona_dataset = load_dataset("proj-persona/PersonaHub", data_files="persona.jsonl")['train']
-    if args.sample_size > 0:
-        persona_dataset = persona_dataset[:args.sample_size]
-    print(f"Total number of input personas: {len(persona_dataset['persona'])}")
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    items = [
+        {"prompt": request_input_format(fill_template(template, persona), tokenizer), "input persona": persona}
+        for persona in personas
+    ]
+    print(f"Sample 0: {items[0]['prompt']}")
 
-    # Load the model and tokenizer
-    model_path = args.model_path
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    llm = LLM(model=model_path, tensor_parallel_size=4) # please set tensor_parallel_size based on the GPUs you are using
+    llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
+    sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop=["<|eot_id|>"])
 
-    prompts = []
-    max_len = 2048
-
-    for persona in persona_dataset['persona']:
-        persona = persona.strip()
-        user_prompt = template.format(persona=persona)
-        prompt = request_input_format(user_prompt, tokenizer)
-        prompts.append(prompt)
-
-    print(f"Loaded {len(prompts)} entries to process...\n\n")
-    print(f"Sample 0: {prompts[0]}")
-
-    sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=max_len, stop=["<|eot_id|>"])
-    outputs = llm.generate(prompts, sampling_params)
-
-    with open(args.output_path, 'w') as out:
-        for i, output in enumerate(outputs):
-            out_txt = output.outputs[0].text
-            finish_reason = output.outputs[0].finish_reason
-            data = {'prompt': output.prompt, "input persona": persona_dataset['persona'][i].strip(), "finish_reason": finish_reason}
-            data['synthesized text'] = out_txt
-            out.write(json.dumps(data, ensure_ascii=False) + '\n')
+    out, done = open_output(args.output_path, args.resume, key="prompt")
+    with out:
+        items = skip_done(items, done, key="prompt")
+        print(f"Loaded {len(items)} entries to process...\n\n")
+        synthesize(llm, tokenizer, sampling_params, items, out)
 
     print(f"Outputted the results to: {args.output_path}")
 
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Synthesize text using a specified model and template.")
-    parser.add_argument('--sample_size', type=int, default=0, help='Number of samples to process from the dataset; Set it to 0 if you want to use the full set of 200k personas.')
-    parser.add_argument('--model_path', type=str, required=True, help='Path to the model.')
-    parser.add_argument('--output_path', type=str, required=True, help='Path to the output file.')
-    parser.add_argument(
-        '--template', 
-        type=str, 
-        required=True, 
-        choices=['instruction', 'knowledge', 'npc', 'math'], 
-        help=(
-            "Prompt templates. Choose from 'instruction', 'knowledge', 'math' or 'npc'. "
-            "You can also add more customized templates in code/templates.py"
-        )
-    )
-    args = parser.parse_args()
-    main(args)
+    parser = build_parser()
+    parser.add_argument('--model_path', required=True, help='Path to the model.')
+    parser.add_argument('--tensor_parallel_size', type=positive_int, default=4, help='Number of GPUs to split the model across.')
+    main(parser.parse_args())
