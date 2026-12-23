@@ -1,8 +1,11 @@
+import os
+import signal
 import sys
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 
-from openai import BadRequestError, OpenAI
+from openai import BadRequestError, OpenAI, Timeout
 from tqdm import tqdm
 
 from synthesis_utils import (
@@ -40,79 +43,85 @@ def get_response(client, model, user_prompt):
     return choice.message.content, choice.finish_reason
 
 
-def synthesize(client, model, items, out, num_workers):
-    """Write one record per item, in order, and return how many got no output.
+def synthesize(client, model, items, out, num_workers, total=None, stop=None):
+    """Write one record per item as soon as it finishes, and return how many got no output.
 
-    If a request fails for good or the run is interrupted with Ctrl-C, no new
-    requests are started, the results of those already running are saved, and
-    the error is raised.
+    If a request fails for good or the `stop` event is set, no new requests are
+    started and the results of those already running are saved. The error, if
+    any, is then raised.
     """
     skipped = 0
     failure = None
-    pending = deque()
-
-    def finish_oldest():
-        nonlocal skipped, failure
-        item, future = pending[0]
-        if failure is not None and future.cancel():
-            pending.popleft()
-            return
-        try:
-            text, finish_reason = future.result()
-        except Exception as error:
-            pending.popleft()
-            failure = failure or error
-            return
-        pending.popleft()
-        progress.update()
-        if text:
-            write_record(out, {**item, "finish_reason": finish_reason, "synthesized text": text})
-        else:
-            skipped += 1
-
-    with ThreadPoolExecutor(num_workers) as pool, tqdm(total=len(items)) as progress:
-        try:
-            for item in items:
-                pending.append((item, pool.submit(get_response, client, model, item["user_prompt"])))
-                if len(pending) >= 2 * num_workers:
-                    finish_oldest()
-                if failure is not None:
-                    break
-            while pending and failure is None:
-                finish_oldest()
-        except KeyboardInterrupt as interrupt:
-            failure = interrupt
-        while pending:
-            finish_oldest()
+    items = iter(items)
+    running = {}
+    with ThreadPoolExecutor(num_workers) as pool, tqdm(total=total) as progress:
+        while True:
+            if failure is None and not (stop and stop.is_set()):
+                for item in islice(items, num_workers - len(running)):
+                    running[pool.submit(get_response, client, model, item["user_prompt"])] = item
+            if not running:
+                break
+            for future in wait(running, return_when=FIRST_COMPLETED).done:
+                item = running.pop(future)
+                try:
+                    text, finish_reason = future.result()
+                except Exception as error:
+                    failure = failure or error
+                    continue
+                progress.update()
+                if text:
+                    write_record(out, {**item, "finish_reason": finish_reason, "synthesized text": text})
+                else:
+                    skipped += 1
 
     if failure is not None:
         raise failure
     return skipped
 
 
+def stop_on_signal():
+    """Return an event set by the first Ctrl-C or SIGTERM; a second one quits immediately."""
+    stop = threading.Event()
+
+    def handler(signum, frame):
+        stop.set()
+        signal.signal(signum, signal.SIG_DFL)
+        # print() is not safe in a signal handler.
+        os.write(2, b"\nSaving the requests in progress. Interrupt again to quit without them.\n")
+
+    signal.signal(signal.SIGINT, handler)
+    signal.signal(signal.SIGTERM, handler)
+    return stop
+
+
 def main(args):
     template = TEMPLATES[args.template]
-    # Set up your config/env/api for calling openai models. Rate limits and
-    # transient errors are retried with exponential backoff.
-    client = OpenAI(max_retries=8)
+    # Set up your config/env/api for calling openai models. Rate limits and transient
+    # errors are retried with exponential backoff, enough for an outage of a few minutes.
+    client = OpenAI(max_retries=30, timeout=Timeout(300, connect=5))
 
     personas = load_personas(args.sample_size)
     print(f"Total number of input personas: {len(personas)}")
-    items = [{"user_prompt": fill_template(template, persona), "input persona": persona} for persona in personas]
 
-    out, done = open_output(args.output_path, "user_prompt", args.resume, args.overwrite)
+    out, done = open_output(args.output_path, args, prompt_field="user_prompt")
     with out:
-        items = skip_done(items, done, key="user_prompt")
+        personas = skip_done(personas, done)
         if args.resume:
-            print(f"Resuming with {len(items)} personas left")
+            print(f"Resuming with {len(personas)} personas left")
+        # Built on demand: 200k filled npc prompts take several GB.
+        items = ({"user_prompt": fill_template(template, persona), "input persona": persona} for persona in personas)
+        stopped_early = f"Stopped early. Finished results are in {args.output_path}; rerun with --resume to continue."
+        stop = stop_on_signal()
         try:
-            skipped = synthesize(client, args.model, items, out, args.num_workers)
-        except (Exception, KeyboardInterrupt):
-            print(f"Stopped early. Finished results are in {args.output_path}; rerun with --resume to continue.", file=sys.stderr)
+            skipped = synthesize(client, args.model, items, out, args.num_workers, len(personas), stop)
+        except Exception:
+            print(stopped_early, file=sys.stderr)
             raise
 
     if skipped:
-        print(f"{skipped} personas got no output because the model declined the prompt", file=sys.stderr)
+        print(f"{skipped} personas got no output because the prompt was declined or the response was empty; --resume tries them again", file=sys.stderr)
+    if stop.is_set():
+        raise SystemExit(stopped_early)
     print(f"Outputted the results to: {args.output_path}")
 
 

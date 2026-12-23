@@ -1,14 +1,20 @@
 import io
 import json
+import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import openai
 import pytest
 
 import openai_synthesize
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class Api:
@@ -72,20 +78,34 @@ def texts(out):
     return [json.loads(line)["synthesized text"] for line in out.getvalue().splitlines()]
 
 
-def test_runs_concurrently_and_keeps_the_input_order(api):
+def test_runs_concurrently(api):
     barrier = threading.Barrier(4, timeout=10)
 
     def reply(prompt):
         barrier.wait()  # only passes when 4 requests are in flight together
-        time.sleep(0.05 if prompt == "p0" else 0)
         return 200, completion(prompt.upper())
 
     api.reply = reply
     skipped, out = run(api, [f"p{i}" for i in range(12)])
     assert skipped == 0
-    assert texts(out) == [f"P{i}" for i in range(12)]
-    assert json.loads(out.getvalue().splitlines()[0]) == {
+    assert sorted(texts(out)) == sorted(f"P{i}" for i in range(12))
+    assert min(map(json.loads, out.getvalue().splitlines()), key=lambda r: r["user_prompt"]) == {
         "user_prompt": "p0", "input persona": "p0", "finish_reason": "stop", "synthesized text": "P0"}
+
+
+def test_a_slow_request_does_not_hold_up_the_others(api):
+    others_done = threading.Event()
+
+    def reply(prompt):
+        if prompt == "p0":
+            assert others_done.wait(10)
+        elif prompt == "p99":
+            others_done.set()
+        return 200, completion(prompt)
+
+    api.reply = reply
+    _, out = run(api, [f"p{i}" for i in range(100)])
+    assert len(texts(out)) == 100 and texts(out).index("p0") >= 95
 
 
 def test_transient_errors_are_retried(api):
@@ -107,28 +127,9 @@ def test_fatal_errors_stop_the_run_but_keep_finished_results(api, status, code):
     failure, out = run(api, [f"p{i}" for i in range(500)], max_retries=0)
     assert isinstance(failure, openai.APIStatusError) and failure.status_code == status
     prompts = [json.loads(line)["user_prompt"] for line in out.getvalue().splitlines()]
-    assert prompts[:5] == ["p0", "p1", "p2", "p3", "p4"] and "p5" not in prompts
+    assert "p5" not in prompts
     assert len(prompts) == len(api.prompts) - 1  # every paid result is saved
-    assert len(api.prompts) < 30
-
-
-def test_ctrl_c_keeps_the_results_of_running_requests(api):
-    main_thread = threading.main_thread().ident
-
-    def reply(prompt):
-        if prompt == "p20":
-            signal.pthread_kill(main_thread, signal.SIGINT)
-        time.sleep(0.1)
-        return 200, completion("ok")
-
-    api.reply = reply
-    out = io.StringIO()
-    items = [{"user_prompt": f"p{i}"} for i in range(500)]
-    with pytest.raises(KeyboardInterrupt):
-        openai_synthesize.synthesize(api.client(), "m", items, out, 4)
-    saved = [json.loads(line)["user_prompt"] for line in out.getvalue().splitlines()]
-    assert sorted(saved) == sorted(api.prompts)  # every paid result is saved, once
-    assert len(saved) < 40
+    assert len(api.prompts) < 15
 
 
 def test_main_resumes_after_a_failure(api, monkeypatch, tmp_path):
@@ -147,3 +148,29 @@ def test_main_resumes_after_a_failure(api, monkeypatch, tmp_path):
     records = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
     assert sorted(r["input persona"] for r in records) == sorted(f"persona {i}" for i in range(40))
     assert len(api.prompts) == 41  # only the failed request was repeated
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_interrupting_saves_the_requests_in_progress(api, tmp_path, signum):
+    def reply(prompt):
+        time.sleep(0.2)
+        return 200, completion("ok")
+
+    api.reply = reply
+    path = tmp_path / "out.jsonl"
+    script = (
+        "import openai_synthesize as s, sys\n"
+        "s.load_personas = lambda size: [f'persona {i}' for i in range(1000)]\n"
+        "args = s.build_parser().parse_args(['--template', 'math', '--output_path', sys.argv[1]])\n"
+        "args.model, args.num_workers = 'm', 4\n"
+        "s.main(args)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": "code", "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server.server_port}"}
+    process = subprocess.Popen([sys.executable, "-c", script, str(path)], cwd=ROOT, env=env, stderr=subprocess.PIPE, text=True)
+    while len(api.prompts) < 10 and process.poll() is None:
+        time.sleep(0.01)
+    process.send_signal(signum)
+    _, stderr = process.communicate(timeout=20)
+
+    assert process.returncode == 1 and "--resume" in stderr
+    assert len(path.read_text().splitlines()) == len(api.prompts) < 20

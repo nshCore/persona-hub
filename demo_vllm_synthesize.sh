@@ -1,4 +1,5 @@
 #!/bin/bash
+# Extra arguments are passed on, e.g. --resume or --overwrite if the output file already exists.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -9,5 +10,4 @@ model_path=meta-llama/Meta-Llama-3-70B-Instruct # feel free to replace it with a
 num_gpus=4    # number of GPUs to split the model across
 
 # ensure that the necessary libraries such as transformers and vllm are installed or configured properly before running the following command.
-# Extra options are passed on, e.g. bash demo_vllm_synthesize.sh --resume
 python code/vllm_synthesize.py --model_path "$model_path" --tensor_parallel_size "$num_gpus" --template "$template" --sample_size "$sample_size" --output_path "$out_path" "$@"

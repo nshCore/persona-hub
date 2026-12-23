@@ -2,4 +2,5 @@ datasets
 transformers
 openai>=1.0
 tqdm
+jinja2>=3.1.6  # used by transformers to apply chat templates
 # vllm  # only needed for demo_vllm_synthesize.sh
