@@ -69,7 +69,10 @@ def test_existing_results_are_only_discarded_with_overwrite(tmp_path):
     assert personas(path) == ["a"]
     out, done = open_output(path, "--overwrite")
     out.close()
-    assert path.read_text() == "" and not done
+    assert not done
+    with pytest.raises(SystemExit):
+        open_output(path, "--overwrite", "--resume")
+    assert personas(path) == ["a"]  # the scripts empty it when they start generating
 
 
 def test_resume_counts_duplicates_and_drops_an_interrupted_write(tmp_path):
@@ -97,7 +100,7 @@ def test_resume_keeps_a_complete_last_record_without_newline(tmp_path):
 @pytest.mark.parametrize("content", [
     record("a") + "\nnot json\n",
     '{"some": "other file"}',  # valid JSON without a final newline
-    '{"user_prompt": "hand-made", "answer": "my data"}',
+    '{"user_prompt": "a", "completion": "b"}',
     "{",
     "not json",
     record("a", template="npc") + "\n",
@@ -128,4 +131,5 @@ def test_half_an_emoji_is_saved(tmp_path):
     out, _ = open_output(path)
     with out:
         utils.write_record(out, {"text": "é \ud83d"})
+        assert path.read_bytes().endswith(b"\n")  # on disk already, in case the process is killed
     assert json.loads(path.read_text(encoding="utf-8")) == {"text": "é \ud83d"}

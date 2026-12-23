@@ -81,6 +81,7 @@ def open_output(path, args, prompt_field):
 
     Results cost money or GPU time, so an existing file is only replaced with
     --overwrite, and only resumed if this script wrote it with this template.
+    With --overwrite, the caller empties the file once it is ready to generate.
     """
     done = Counter()
     # Line buffering keeps every finished record if the run is interrupted. Models
@@ -90,10 +91,8 @@ def open_output(path, args, prompt_field):
     try:
         # Nothing may be read or removed before the lock is held.
         lock_output(out, path)
-        if os.path.getsize(path) > 0:
-            if args.overwrite:
-                os.truncate(path, 0)
-            elif args.resume:
+        if os.path.getsize(path) > 0 and not args.overwrite:
+            if args.resume:
                 done = read_done(path, args.template, prompt_field, out)
             else:
                 raise SystemExit(f"{path} already has results. Use --resume to continue that run or --overwrite to discard them.")

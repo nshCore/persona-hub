@@ -112,7 +112,8 @@ def synthesize(client, model, items, out, num_workers, total=None, stop=None):
                         failure = failure or error
                         stop.set()
                     continue
-                with suppress(OSError):  # e.g. a closed terminal; the results matter more
+                # The terminal may be gone, or Ctrl-C may have stopped a pipe such as `| tee`.
+                with suppress(OSError):
                     progress.update()
 
     if failure is not None:
@@ -126,9 +127,10 @@ def stop_on_signal():
 
     def handler(signum, frame):
         stop.set()
-        signal.signal(signum, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         # print() is not safe in a signal handler.
-        with suppress(OSError):  # the terminal may be gone
+        with suppress(OSError):
             os.write(2, b"\nSaving the requests in progress. Interrupt again to quit without them.\n")
 
     signal.signal(signal.SIGINT, handler)
@@ -139,13 +141,15 @@ def stop_on_signal():
 def main(args):
     template = TEMPLATES[args.template]
     # Set up your config/env/api for calling openai models. get_response does the retries.
-    client = OpenAI(max_retries=0, timeout=Timeout(300, connect=5))
+    client = OpenAI(max_retries=0, timeout=Timeout(600, connect=5))
 
     personas = load_personas(args.sample_size)
     print(f"Total number of input personas: {len(personas)}")
 
     out, done = open_output(args.output_path, args, prompt_field="user_prompt")
     with out:
+        if args.overwrite:
+            out.truncate(0)
         personas = skip_done(personas, done)
         if args.resume:
             print(f"Resuming with {len(personas)} personas left")
