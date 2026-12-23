@@ -31,7 +31,7 @@ class Api:
                 prompt = request["messages"][1]["content"]
                 api.prompts.append(prompt)
                 status, body = api.reply(prompt)
-                payload = json.dumps(body).encode()
+                payload = body if isinstance(body, bytes) else json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -118,11 +118,14 @@ def test_declined_prompts_are_skipped_and_counted(api):
     replies = {
         "bad": (400, error("invalid_prompt")),
         "empty": (200, completion(None)),
-        "malformed": (200, {**completion(""), "choices": []}),
+        "no choices": (200, {**completion(""), "choices": []}),
+        "no message": (200, {**completion(""), "choices": [{"index": 0, "finish_reason": "stop", "message": None}]}),
+        "not an object": (200, []),
+        "cut off": (200, b'{"id": "x", "cho'),
     }
     api.reply = lambda prompt: replies.get(prompt, (200, completion("ok")))
-    skipped, out = run(api, ["a", "bad", "empty", "malformed", "b"])
-    assert (skipped, texts(out)) == (3, ["ok", "ok"])
+    skipped, out = run(api, ["a", *replies, "b"])
+    assert (skipped, texts(out)) == (6, ["ok", "ok"])
 
 
 @pytest.mark.parametrize("status, code", [(401, "invalid_api_key"), (400, "unsupported_value"), (429, "insufficient_quota")])
@@ -229,6 +232,14 @@ def test_a_run_without_any_text_is_stopped(api):
     with pytest.raises(RuntimeError, match="in a row had no text"):
         openai_synthesize.synthesize(api.client(), "m", items, io.StringIO(), 4)
     assert len(api.prompts) < openai_synthesize.MAX_EMPTY_IN_A_ROW + 10
+
+
+def test_many_declined_prompts_in_a_row_do_not_stop_the_run(api):
+    # --resume starts with all the prompts that were declined before the interruption.
+    declined = [f"declined {i}" for i in range(2 * openai_synthesize.MAX_EMPTY_IN_A_ROW)]
+    api.reply = lambda prompt: (400, error("content_filter")) if prompt in declined else (200, completion("ok"))
+    skipped, out = run(api, [*declined, "a"])
+    assert (skipped, texts(out)) == (len(declined), ["ok"])
 
 
 def test_a_failed_write_is_reported_and_later_results_are_still_written(api):
