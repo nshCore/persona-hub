@@ -2,3 +2,4 @@ datasets
 transformers
 openai
 tqdm
+# vllm  # only needed for demo_vllm_synthesize.sh

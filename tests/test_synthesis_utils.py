@@ -1,0 +1,61 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import datasets
+import pytest
+
+import synthesis_utils as utils
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_repo_root_on_path_does_not_shadow_stdlib_code_module():
+    # pdb needs the standard library's `code` module, and torch imports pdb.
+    subprocess.run([sys.executable, "-c", "import pdb"], cwd=ROOT, env={"PYTHONPATH": str(ROOT)}, check=True)
+
+
+@pytest.mark.parametrize("name", utils.TEMPLATES)
+def test_templates_insert_the_persona_verbatim(name):
+    assert "A {curly} persona" in utils.TEMPLATES[name].format(persona="A {curly} persona")
+
+
+@pytest.mark.parametrize("sample_size, expected", [(0, ["a", "b", "c"]), (2, ["a", "b"]), (99, ["a", "b", "c"])])
+def test_load_personas(monkeypatch, sample_size, expected):
+    data = datasets.Dataset.from_dict({"persona": [" a", "b\n", "c"]})
+    monkeypatch.setattr(utils, "load_dataset", lambda *args, **kwargs: {"train": data})
+    assert utils.load_personas(sample_size) == expected
+
+
+def test_negative_sample_size_is_rejected():
+    with pytest.raises(SystemExit):
+        utils.build_parser().parse_args(["--template", "math", "--output_path", "x", "--sample_size", "-1"])
+
+
+def test_without_resume_the_output_is_overwritten(tmp_path):
+    path = tmp_path / "out.jsonl"
+    path.write_text("old\n")
+    out, done = utils.open_output(path, resume=False, key="p")
+    out.close()
+    assert path.read_text() == "" and not done
+
+
+def test_resume_drops_an_incomplete_last_line_and_counts_duplicates(tmp_path):
+    path = tmp_path / "out.jsonl"
+    path.write_text('{"p": "é"}\n{"p": "b"}\n{"p": "c', encoding="utf-8")
+    out, done = utils.open_output(path, resume=True, key="p")
+    with out:
+        todo = utils.skip_done([{"p": p} for p in ["é", "b", "b", "c"]], done, key="p")
+        for item in todo:
+            utils.write_record(out, item)
+    assert todo == [{"p": "b"}, {"p": "c"}]
+    assert [json.loads(line)["p"] for line in path.read_text(encoding="utf-8").splitlines()] == ["é", "b", "b", "c"]
+
+
+def test_resume_refuses_a_foreign_file_without_changing_it(tmp_path):
+    path = tmp_path / "out.jsonl"
+    path.write_text('{"p": "a"}\nnot json\n')
+    with pytest.raises(ValueError, match="line 2"):
+        utils.open_output(path, resume=True, key="p")
+    assert path.read_text() == '{"p": "a"}\nnot json\n'

@@ -1,67 +1,112 @@
-import argparse
-import json
-from openai import OpenAI
-from prompt_templates import instruction_template, knowledge_template, npc_template, math_template
-from datasets import load_dataset
+import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+from openai import BadRequestError, OpenAI
 from tqdm import tqdm
 
-system_prompt = '''You are a helpful assistant.'''
-client = OpenAI()   # set up your config/env/api for calling openai models
+from synthesis_utils import (
+    SYSTEM_PROMPT,
+    TEMPLATES,
+    build_parser,
+    load_personas,
+    open_output,
+    positive_int,
+    skip_done,
+    write_record,
+)
 
-def get_response(user_prompt):
-    completion = client.chat.completions.create(
-        model="gpt-4o",
-        temperature=0.7,
-        messages=[
-            {"role": "system", "content":  f"{system_prompt}"},
-            {"role": "user", "content": f"{user_prompt}"}
-        ]
-    )
+# Error codes that reject one specific prompt; any other error would affect every request.
+REJECTED_PROMPT_CODES = {"content_filter", "content_policy_violation", "invalid_prompt"}
+
+
+def get_response(client, model, user_prompt):
+    """Return the generated text, or None if the model declined this prompt."""
+    try:
+        completion = client.chat.completions.create(
+            model=model,
+            temperature=0.7,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt}
+            ]
+        )
+    except BadRequestError as error:
+        if error.code in REJECTED_PROMPT_CODES:
+            return None
+        raise
     return completion.choices[0].message.content
 
+
+def synthesize(client, model, items, out, num_workers):
+    """Write one record per item, in order, and return how many got no output.
+
+    If a request fails for good, no new ones are started, the results of those
+    already running are saved, and the error is raised.
+    """
+    skipped = 0
+    failure = None
+    pending = deque()
+
+    def finish_oldest():
+        nonlocal skipped, failure
+        item, future = pending.popleft()
+        if failure is not None and future.cancel():
+            return
+        try:
+            text = future.result()
+        except Exception as error:
+            failure = failure or error
+            return
+        progress.update()
+        if text:
+            write_record(out, {**item, "synthesized text": text})
+        else:
+            skipped += 1
+
+    with ThreadPoolExecutor(num_workers) as pool, tqdm(total=len(items)) as progress:
+        for item in items:
+            pending.append((item, pool.submit(get_response, client, model, item["user_prompt"])))
+            if len(pending) >= 2 * num_workers:
+                finish_oldest()
+            if failure is not None:
+                break
+        while pending:
+            finish_oldest()
+
+    if failure is not None:
+        raise failure
+    return skipped
+
+
 def main(args):
-    # Load the appropriate template
-    if args.template == "instruction":
-        template = instruction_template
-    elif args.template == "knowledge":
-        template = knowledge_template
-    elif args.template == "npc":
-        template = npc_template
-    elif args.template == "math":
-        template = math_template
-    else:
-        raise ValueError("Invalid template type. Choose from 'instruction', 'knowledge', 'npc', or 'math'.")
+    template = TEMPLATES[args.template]
+    # Set up your config/env/api for calling openai models. Rate limits and
+    # transient errors are retried with exponential backoff.
+    client = OpenAI(max_retries=8)
 
-    # Load the dataset
-    persona_dataset = load_dataset("proj-persona/PersonaHub", data_files="persona.jsonl")['train']
-    if args.sample_size > 0:
-        persona_dataset = persona_dataset[:args.sample_size]
-    print(f"Total number of input personas: {len(persona_dataset['persona'])}")
+    personas = load_personas(args.sample_size)
+    print(f"Total number of input personas: {len(personas)}")
+    items = [{"user_prompt": template.format(persona=persona), "input persona": persona} for persona in personas]
 
-    with open(args.output_path, "w") as out:
-        for persona in tqdm(persona_dataset['persona']):
-            persona = persona.strip()
-            user_prompt = template.format(persona=persona)
-            gpt4o_out_text = get_response(user_prompt)
-            o = {"user_prompt": user_prompt, "input persona": persona, "synthesized text": gpt4o_out_text}
-            out.write(json.dumps(o, ensure_ascii=False) + '\n')
+    out, done = open_output(args.output_path, args.resume, key="user_prompt")
+    with out:
+        items = skip_done(items, done, key="user_prompt")
+        if args.resume:
+            print(f"Resuming with {len(items)} personas left")
+        try:
+            skipped = synthesize(client, args.model, items, out, args.num_workers)
+        except Exception:
+            print(f"Stopped early. Finished results are in {args.output_path}; rerun with --resume to continue.", file=sys.stderr)
+            raise
 
+    if skipped:
+        print(f"{skipped} personas got no output because the model declined the prompt", file=sys.stderr)
     print(f"Outputted the results to: {args.output_path}")
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Synthesize text using a specified model and template.")
-    parser.add_argument('--sample_size', type=int, default=0, help='Number of samples to process from the dataset; Set it to 0 if you want to use the full set of 200k personas.')
-    parser.add_argument(
-        '--template', 
-        type=str, 
-        required=True, 
-        choices=['instruction', 'knowledge', 'npc', 'math'], 
-        help=(
-            "Prompt templates. Choose from 'instruction', 'knowledge', 'math' or 'npc'. "
-            "You can also add more customized templates in prompt_templates.py"
-        )
-    )
-    parser.add_argument('--output_path', type=str, required=True, help='Path to the output file.')
 
-    args = parser.parse_args()
-    main(args)
+if __name__ == "__main__":
+    parser = build_parser()
+    parser.add_argument('--model', default='gpt-4o', help='OpenAI model to use.')
+    parser.add_argument('--num_workers', type=positive_int, default=8, help='Number of concurrent requests.')
+    main(parser.parse_args())
