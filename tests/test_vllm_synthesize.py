@@ -15,7 +15,10 @@ def vllm_synthesize(monkeypatch):
     # vLLM needs a GPU build, so only its interface is stubbed.
     stub = ModuleType("vllm")
     stub.LLM = stub.SamplingParams = object
+    params = ModuleType("vllm.sampling_params")
+    params.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final only")
     monkeypatch.setitem(sys.modules, "vllm", stub)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", params)
     monkeypatch.delitem(sys.modules, "vllm_synthesize", raising=False)
     import vllm_synthesize
     return vllm_synthesize
@@ -33,27 +36,56 @@ def tokenizer():
 
 
 class FakeLLM:
+    """Runs up to 2 requests at a time and finishes the newest first."""
+
     def __init__(self):
-        self.calls = []
+        self.llm_engine = self
+        self.requests = []
+        self.waiting = []
+        self.longest_queue = 0
 
-    def generate(self, prompts, sampling_params):
-        self.calls.append(prompts)
-        start = sum(len(call) for call in self.calls[:-1])
-        return [SimpleNamespace(outputs=[SimpleNamespace(text=f"t{start + i}", finish_reason="stop")]) for i in range(len(prompts))]
+    def add_request(self, request_id, prompt, sampling_params):
+        self.requests.append(prompt["prompt_token_ids"])
+        self.waiting.append((request_id, len(self.requests)))
+        self.longest_queue = max(self.longest_queue, len(self.waiting))
+
+    def step(self):
+        *unfinished, (request_id, number) = self.waiting[:2]
+        self.waiting.remove((request_id, number))
+        outputs = [SimpleNamespace(request_id=other, finished=False) for other, _ in unfinished]
+        return outputs + [SimpleNamespace(request_id=request_id, finished=True, outputs=[SimpleNamespace(text=f"t{number}", finish_reason="stop")])]
 
 
-def test_generates_in_chunks_with_a_single_bos_token(vllm_synthesize, tokenizer):
-    items = [{"prompt": vllm_synthesize.request_input_format(f"hi {i}", tokenizer), "input persona": str(i)} for i in range(5)]
+def make_items(vllm_synthesize, tokenizer, count):
+    return [{"prompt": vllm_synthesize.request_input_format(f"hi {i}", tokenizer), "input persona": str(i)} for i in range(1, count + 1)]
+
+
+def test_each_result_is_saved_with_its_own_persona_and_a_single_bos_token(vllm_synthesize, tokenizer, monkeypatch):
+    monkeypatch.setattr(vllm_synthesize, "TOKENIZE_BATCH_SIZE", 2)
+    items = make_items(vllm_synthesize, tokenizer, 9)
     assert tokenizer(items[0]["prompt"])["input_ids"].count(0) == 2  # what passing plain text would do
 
     llm, out = FakeLLM(), io.StringIO()
-    vllm_synthesize.synthesize(llm, tokenizer, None, items, out, chunk_size=2)
+    vllm_synthesize.synthesize(llm, tokenizer, None, items, out, queue_size=4)
 
-    assert [len(call) for call in llm.calls] == [2, 2, 1]
-    assert all(prompt["prompt_token_ids"].count(0) == 1 for call in llm.calls for prompt in call)
+    assert llm.longest_queue in (4, 5)  # topped up in batches of 2
+    assert len(llm.requests) == 9 and all(ids.count(0) == 1 for ids in llm.requests)
     records = [json.loads(line) for line in out.getvalue().splitlines()]
-    assert [(r["input persona"], r["synthesized text"]) for r in records] == [(str(i), f"t{i}") for i in range(5)]
+    assert sorted((r["input persona"], r["synthesized text"]) for r in records) == [(str(i), f"t{i}") for i in range(1, 10)]
     assert list(records[0]) == ["prompt", "input persona", "finish_reason", "synthesized text"]
+
+
+def test_finished_results_are_saved_when_the_run_is_interrupted(vllm_synthesize, tokenizer):
+    class InterruptedLLM(FakeLLM):
+        def step(self):
+            if len(self.waiting) == 2:
+                raise KeyboardInterrupt
+            return super().step()
+
+    out = io.StringIO()
+    with pytest.raises(KeyboardInterrupt):
+        vllm_synthesize.synthesize(InterruptedLLM(), tokenizer, None, make_items(vllm_synthesize, tokenizer, 5), out)
+    assert len(out.getvalue().splitlines()) == 3
 
 
 @pytest.fixture
@@ -82,8 +114,8 @@ def test_resume_across_a_date_change_in_the_chat_template(run_main, tokenizer):
     tokenizer.chat_template = "Monday " + template
     run_main(lambda: llm, ["a", "b"])
     tokenizer.chat_template = "Tuesday " + template
-    assert run_main(lambda: llm, ["a", "b", "c"], "--resume") == ["a", "b", "c"]
-    assert [len(call) for call in llm.calls] == [2, 1]
+    assert sorted(run_main(lambda: llm, ["a", "b", "c"], "--resume")) == ["a", "b", "c"]
+    assert len(llm.requests) == 3
     run_main(fail_to_load, ["a", "b", "c"], "--resume")  # nothing left, so the model is not loaded
 
 
