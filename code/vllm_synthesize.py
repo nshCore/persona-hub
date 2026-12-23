@@ -55,13 +55,13 @@ def main(args):
     ]
     print(f"Sample 0: {items[0]['prompt']}")
 
-    llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
-
-    out, done = open_output(args.output_path, args.resume, key="prompt")
+    out, done = open_output(args.output_path, "prompt", args.resume, args.overwrite)
     with out:
         items = skip_done(items, done, key="prompt")
         print(f"Loaded {len(items)} entries to process...\n\n")
-        synthesize(llm, tokenizer, build_sampling_params(tokenizer), items, out)
+        if items:
+            llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
+            synthesize(llm, tokenizer, build_sampling_params(tokenizer), items, out)
 
     print(f"Outputted the results to: {args.output_path}")
 

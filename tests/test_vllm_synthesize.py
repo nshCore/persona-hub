@@ -61,3 +61,28 @@ def test_llama_end_of_turn_token_stops_generation(vllm_synthesize, tokenizer, mo
     assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids is None
     tokenizer.add_special_tokens({"additional_special_tokens": ["<|eot_id|>"]})
     assert vllm_synthesize.build_sampling_params(tokenizer).stop_token_ids == [tokenizer.convert_tokens_to_ids("<|eot_id|>")]
+
+
+def test_main_resumes_and_loads_the_model_only_when_needed(vllm_synthesize, tokenizer, monkeypatch, tmp_path):
+    loaded = []
+
+    def load_llm(**options):
+        loaded.append(options)
+        return FakeLLM()
+
+    monkeypatch.setattr(vllm_synthesize, "LLM", load_llm)
+    monkeypatch.setattr(vllm_synthesize, "SamplingParams", SimpleNamespace)
+    monkeypatch.setattr(vllm_synthesize, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda path: tokenizer))
+    monkeypatch.setattr(vllm_synthesize, "load_personas", lambda size: ["a", "b", "c"][:size])
+    path = tmp_path / "out.jsonl"
+
+    def run(sample_size):
+        vllm_synthesize.main(SimpleNamespace(
+            template="math", sample_size=sample_size, output_path=path, resume=True, overwrite=False,
+            model_path="m", tensor_parallel_size=2))
+        return [json.loads(line)["input persona"] for line in path.read_text().splitlines()]
+
+    assert run(1) == ["a"]
+    assert run(3) == ["a", "b", "c"]
+    assert run(3) == ["a", "b", "c"]
+    assert loaded == [{"model": "m", "tensor_parallel_size": 2}] * 2

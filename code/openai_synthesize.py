@@ -100,7 +100,7 @@ def main(args):
     print(f"Total number of input personas: {len(personas)}")
     items = [{"user_prompt": fill_template(template, persona), "input persona": persona} for persona in personas]
 
-    out, done = open_output(args.output_path, args.resume, key="user_prompt")
+    out, done = open_output(args.output_path, "user_prompt", args.resume, args.overwrite)
     with out:
         items = skip_done(items, done, key="user_prompt")
         if args.resume:

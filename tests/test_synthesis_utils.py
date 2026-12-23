@@ -47,10 +47,13 @@ def test_negative_sample_size_is_rejected():
         utils.build_parser().parse_args(["--template", "math", "--output_path", "x", "--sample_size", "-1"])
 
 
-def test_without_resume_the_output_is_overwritten(tmp_path):
+def test_existing_results_are_only_discarded_on_request(tmp_path):
     path = tmp_path / "out.jsonl"
     path.write_text("old\n")
-    out, done = utils.open_output(path, resume=False, key="p")
+    with pytest.raises(SystemExit, match="--resume"):
+        utils.open_output(path, key="p")
+    assert path.read_text() == "old\n"
+    out, done = utils.open_output(path, key="p", overwrite=True)
     out.close()
     assert path.read_text() == "" and not done
 
