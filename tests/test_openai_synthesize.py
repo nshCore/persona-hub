@@ -135,6 +135,7 @@ def test_fatal_errors_stop_the_run_but_keep_finished_results(api, status, code):
 def test_main_resumes_after_a_failure(api, monkeypatch, tmp_path):
     monkeypatch.setattr(openai_synthesize, "OpenAI", lambda **options: api.client(max_retries=0))
     monkeypatch.setattr(openai_synthesize, "load_personas", lambda size: [f"persona {i}" for i in range(40)])
+    monkeypatch.setattr(openai_synthesize, "stop_on_signal", threading.Event)
     parser = openai_synthesize.build_parser()
     args = parser.parse_args(["--template", "math", "--output_path", str(tmp_path / "out.jsonl"), "--resume"])
     args.model, args.num_workers = "m", 2
@@ -150,27 +151,70 @@ def test_main_resumes_after_a_failure(api, monkeypatch, tmp_path):
     assert len(api.prompts) == 41  # only the failed request was repeated
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_interrupting_saves_the_requests_in_progress(api, tmp_path, signum):
-    def reply(prompt):
-        time.sleep(0.2)
-        return 200, completion("ok")
+@pytest.fixture
+def start(api, tmp_path):
+    """Start the script in a real process and wait until it has sent 10 requests."""
+    processes = []
 
-    api.reply = reply
-    path = tmp_path / "out.jsonl"
-    script = (
-        "import openai_synthesize as s, sys\n"
-        "s.load_personas = lambda size: [f'persona {i}' for i in range(1000)]\n"
-        "args = s.build_parser().parse_args(['--template', 'math', '--output_path', sys.argv[1]])\n"
-        "args.model, args.num_workers = 'm', 4\n"
-        "s.main(args)\n"
-    )
-    env = {**os.environ, "PYTHONPATH": "code", "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server.server_port}"}
-    process = subprocess.Popen([sys.executable, "-c", script, str(path)], cwd=ROOT, env=env, stderr=subprocess.PIPE, text=True)
-    while len(api.prompts) < 10 and process.poll() is None:
-        time.sleep(0.01)
+    def start(stderr, delay=0.2):
+        api.reply = lambda prompt: time.sleep(delay) or (200, completion("ok"))
+        script = (
+            "import openai_synthesize as s, sys\n"
+            "s.load_personas = lambda size: [f'persona {i}' for i in range(1000)]\n"
+            "args = s.build_parser().parse_args(['--template', 'math', '--output_path', sys.argv[1]])\n"
+            "args.model, args.num_workers = 'm', 10\n"
+            "s.main(args)\n"
+        )
+        env = {**os.environ, "PYTHONPATH": "code", "OPENAI_API_KEY": "test", "OPENAI_BASE_URL": f"http://127.0.0.1:{api.server.server_port}"}
+        process = subprocess.Popen([sys.executable, "-c", script, str(tmp_path / "out.jsonl")], cwd=ROOT, env=env, stderr=stderr, text=True)
+        processes.append(process)
+        while len(api.prompts) < 10 and process.poll() is None:
+            time.sleep(0.01)
+        return process
+
+    yield start
+    for process in processes:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_interrupting_saves_the_requests_in_progress(api, start, tmp_path, signum):
+    process = start(subprocess.PIPE)
     process.send_signal(signum)
     _, stderr = process.communicate(timeout=20)
-
     assert process.returncode == 1 and "--resume" in stderr
-    assert len(path.read_text().splitlines()) == len(api.prompts) < 20
+    assert len((tmp_path / "out.jsonl").read_text().splitlines()) == len(api.prompts) < 40
+
+
+def test_interrupting_saves_the_requests_in_progress_when_stderr_is_gone(api, start, tmp_path):
+    # Ctrl-C in `... 2>&1 | tee log` also stops tee.
+    read_end, write_end = os.pipe()
+    process = start(write_end)
+    os.close(write_end)
+    os.close(read_end)
+    process.send_signal(signal.SIGINT)
+    assert process.wait(timeout=20) != 0
+    assert len((tmp_path / "out.jsonl").read_text().splitlines()) == len(api.prompts) < 40
+
+
+def test_a_second_interrupt_quits_immediately(start):
+    process = start(subprocess.PIPE, delay=30)
+    process.send_signal(signal.SIGINT)
+    while "Interrupt again" not in process.stderr.readline():
+        pass
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=5) == -signal.SIGTERM
+
+
+def test_overwrite_discards_the_old_results(api, monkeypatch, tmp_path):
+    path = tmp_path / "out.jsonl"
+    path.write_text("old\n")
+    monkeypatch.setattr(openai_synthesize, "OpenAI", lambda **options: api.client())
+    monkeypatch.setattr(openai_synthesize, "load_personas", lambda size: ["a"])
+    monkeypatch.setattr(openai_synthesize, "stop_on_signal", threading.Event)
+    args = openai_synthesize.build_parser().parse_args(["--template", "math", "--output_path", str(path), "--overwrite"])
+    args.model, args.num_workers = "m", 2
+    api.reply = lambda prompt: (200, completion("new"))
+    openai_synthesize.main(args)
+    assert [json.loads(line)["synthesized text"] for line in path.read_text().splitlines()] == ["new"]

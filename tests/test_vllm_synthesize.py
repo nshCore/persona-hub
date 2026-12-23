@@ -56,23 +56,47 @@ def test_generates_in_chunks_with_a_single_bos_token(vllm_synthesize, tokenizer)
     assert list(records[0]) == ["prompt", "input persona", "finish_reason", "synthesized text"]
 
 
-def test_resume_across_a_date_change_in_the_chat_template(vllm_synthesize, tokenizer, monkeypatch, tmp_path):
-    llm, path = FakeLLM(), tmp_path / "out.jsonl"
-    monkeypatch.setattr(vllm_synthesize, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda path: tokenizer))
-    monkeypatch.setattr(vllm_synthesize, "LLM", lambda **options: llm)
-    monkeypatch.setattr(vllm_synthesize, "SamplingParams", lambda **options: None)
-    template = tokenizer.chat_template
-
-    def run(personas, *flags):
+@pytest.fixture
+def run_main(vllm_synthesize, tokenizer, monkeypatch, tmp_path):
+    def run_main(load_model, personas, *flags):
+        monkeypatch.setattr(vllm_synthesize, "AutoTokenizer", SimpleNamespace(from_pretrained=lambda path: tokenizer))
+        monkeypatch.setattr(vllm_synthesize, "LLM", lambda **options: load_model())
+        monkeypatch.setattr(vllm_synthesize, "SamplingParams", lambda **options: None)
         monkeypatch.setattr(vllm_synthesize, "load_personas", lambda size: personas)
-        args = vllm_synthesize.build_parser().parse_args(["--template", "math", "--output_path", str(path), *flags])
+        args = vllm_synthesize.build_parser().parse_args(["--template", "math", "--output_path", str(tmp_path / "out.jsonl"), *flags])
         args.model_path, args.tensor_parallel_size = "m", 1
         vllm_synthesize.main(args)
+        return [json.loads(line)["input persona"] for line in (tmp_path / "out.jsonl").read_text().splitlines()]
 
+    return run_main
+
+
+def fail_to_load():
+    raise RuntimeError("out of memory")
+
+
+def test_resume_across_a_date_change_in_the_chat_template(run_main, tokenizer):
     # Llama 3.2 puts the current date in the prompt, and Llama 3 trims the message.
-    tokenizer.chat_template = "Monday " + template.replace("m.content", "m.content | trim")
-    run(["a", "b"])
-    tokenizer.chat_template = "Tuesday " + template.replace("m.content", "m.content | trim")
-    run(["a", "b", "c"], "--resume")
+    llm = FakeLLM()
+    template = tokenizer.chat_template.replace("m.content", "m.content | trim")
+    tokenizer.chat_template = "Monday " + template
+    run_main(lambda: llm, ["a", "b"])
+    tokenizer.chat_template = "Tuesday " + template
+    assert run_main(lambda: llm, ["a", "b", "c"], "--resume") == ["a", "b", "c"]
     assert [len(call) for call in llm.calls] == [2, 1]
-    assert [json.loads(line)["input persona"] for line in path.read_text().splitlines()] == ["a", "b", "c"]
+    run_main(fail_to_load, ["a", "b", "c"], "--resume")  # nothing left, so the model is not loaded
+
+
+def test_overwrite_keeps_the_old_results_until_the_model_is_loaded(run_main, tmp_path):
+    run_main(FakeLLM, ["a", "b"])
+    old = (tmp_path / "out.jsonl").read_text()
+    with pytest.raises(RuntimeError):
+        run_main(fail_to_load, ["c"], "--overwrite")
+    assert (tmp_path / "out.jsonl").read_text() == old
+    assert run_main(FakeLLM, ["c"], "--overwrite") == ["c"]
+
+
+def test_existing_results_are_reported_before_the_model_is_loaded(run_main):
+    run_main(FakeLLM, ["a"])
+    with pytest.raises(SystemExit, match="--resume"):
+        run_main(fail_to_load, ["a"])

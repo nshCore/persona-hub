@@ -3,6 +3,7 @@ import signal
 import sys
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
 from itertools import islice
 
 from openai import BadRequestError, OpenAI, Timeout
@@ -68,11 +69,13 @@ def synthesize(client, model, items, out, num_workers, total=None, stop=None):
                 except Exception as error:
                     failure = failure or error
                     continue
-                progress.update()
                 if text:
                     write_record(out, {**item, "finish_reason": finish_reason, "synthesized text": text})
                 else:
                     skipped += 1
+                # The terminal may be gone, or Ctrl-C may have stopped a pipe such as `| tee`.
+                with suppress(OSError):
+                    progress.update()
 
     if failure is not None:
         raise failure
@@ -85,9 +88,11 @@ def stop_on_signal():
 
     def handler(signum, frame):
         stop.set()
-        signal.signal(signum, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         # print() is not safe in a signal handler.
-        os.write(2, b"\nSaving the requests in progress. Interrupt again to quit without them.\n")
+        with suppress(OSError):
+            os.write(2, b"\nSaving the requests in progress. Interrupt again to quit without them.\n")
 
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
@@ -98,13 +103,15 @@ def main(args):
     template = TEMPLATES[args.template]
     # Set up your config/env/api for calling openai models. Rate limits and transient
     # errors are retried with exponential backoff, enough for an outage of a few minutes.
-    client = OpenAI(max_retries=30, timeout=Timeout(300, connect=5))
+    client = OpenAI(max_retries=30, timeout=Timeout(600, connect=5))
 
     personas = load_personas(args.sample_size)
     print(f"Total number of input personas: {len(personas)}")
 
     out, done = open_output(args.output_path, args, prompt_field="user_prompt")
     with out:
+        if args.overwrite:
+            out.truncate(0)
         personas = skip_done(personas, done)
         if args.resume:
             print(f"Resuming with {len(personas)} personas left")

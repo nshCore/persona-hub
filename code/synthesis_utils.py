@@ -64,6 +64,7 @@ def open_output(path, args, prompt_field):
 
     Results cost money or GPU time, so an existing file is only replaced with
     --overwrite, and only resumed if this script wrote it with this template.
+    With --overwrite, the caller empties the file once it is ready to generate.
     """
     done = Counter()
     # Line buffering keeps every finished record if the run is interrupted. Models
@@ -71,7 +72,7 @@ def open_output(path, args, prompt_field):
     options = {"encoding": "utf-8", "errors": "backslashreplace", "buffering": 1}
     has_results = os.path.exists(path) and os.path.getsize(path) > 0
     if not has_results or args.overwrite:
-        return open(path, "w", **options), done
+        return open(path, "a", **options), done
     if not args.resume:
         raise SystemExit(f"{path} already has results. Use --resume to continue that run or --overwrite to discard them.")
 
@@ -87,7 +88,8 @@ def open_output(path, args, prompt_field):
                 # Chat templates may trim the prompt or add e.g. the current date around it.
                 same_template = fill_template(template, persona).strip() in prompt
             except (ValueError, KeyError, TypeError) as error:
-                interrupted_write = not line.endswith(b"\n") and (line.startswith(record_start) or record_start.startswith(line))
+                is_json = not isinstance(error, ValueError)
+                interrupted_write = not is_json and not line.endswith(b"\n") and (line.startswith(record_start) or record_start.startswith(line))
                 if interrupted_write:
                     break
                 raise SystemExit(f"Cannot resume: line {number} of {path} is not a record written by this script") from error

@@ -57,6 +57,8 @@ def main(args):
             )
             print(f"Sample 0: {request_input_format(fill_template(template, personas[0]), tokenizer)}")
             llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
+            if args.overwrite:
+                out.truncate(0)
             sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop=["<|eot_id|>"])
             synthesize(llm, tokenizer, sampling_params, items, out)
 
