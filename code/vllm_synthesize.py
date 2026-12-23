@@ -1,3 +1,5 @@
+from itertools import islice
+
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
 
@@ -24,8 +26,8 @@ def request_input_format(user_prompt, tokenizer):
 
 
 def synthesize(llm, tokenizer, sampling_params, items, out, chunk_size=CHUNK_SIZE):
-    for start in range(0, len(items), chunk_size):
-        chunk = items[start:start + chunk_size]
+    items = iter(items)
+    while chunk := list(islice(items, chunk_size)):
         # The chat template already adds the special tokens. Passing the text to
         # vLLM would add them again and give e.g. Llama 3 two BOS tokens.
         token_ids = tokenizer([item["prompt"] for item in chunk], add_special_tokens=False)["input_ids"]
@@ -41,20 +43,22 @@ def main(args):
     print(f"Total number of input personas: {len(personas)}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
-    items = [
-        {"prompt": request_input_format(fill_template(template, persona), tokenizer), "input persona": persona}
-        for persona in personas
-    ]
-    print(f"Sample 0: {items[0]['prompt']}")
 
-    llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
-    sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop=["<|eot_id|>"])
-
-    out, done = open_output(args.output_path, args.resume, key="prompt")
+    # Checked before loading the model, which can take many minutes.
+    out, done = open_output(args.output_path, args, prompt_field="prompt")
     with out:
-        items = skip_done(items, done, key="prompt")
-        print(f"Loaded {len(items)} entries to process...\n\n")
-        synthesize(llm, tokenizer, sampling_params, items, out)
+        personas = skip_done(personas, done)
+        print(f"Loaded {len(personas)} entries to process...\n\n")
+        if personas:
+            # Built on demand: 200k filled npc prompts take several GB.
+            items = (
+                {"prompt": request_input_format(fill_template(template, persona), tokenizer), "input persona": persona}
+                for persona in personas
+            )
+            print(f"Sample 0: {request_input_format(fill_template(template, personas[0]), tokenizer)}")
+            llm = LLM(model=args.model_path, tensor_parallel_size=args.tensor_parallel_size)
+            sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=MAX_TOKENS, stop=["<|eot_id|>"])
+            synthesize(llm, tokenizer, sampling_params, items, out)
 
     print(f"Outputted the results to: {args.output_path}")
 

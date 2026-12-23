@@ -37,29 +37,70 @@ def test_negative_sample_size_is_rejected():
         utils.build_parser().parse_args(["--template", "math", "--output_path", "x", "--sample_size", "-1"])
 
 
-def test_without_resume_the_output_is_overwritten(tmp_path):
+def open_output(path, *flags, template="math"):
+    args = utils.build_parser().parse_args(["--template", template, "--output_path", str(path), *flags])
+    return utils.open_output(path, args, prompt_field="user_prompt")
+
+
+def record(persona, template="math"):
+    prompt = utils.fill_template(utils.TEMPLATES[template], persona)
+    return json.dumps({"user_prompt": prompt, "input persona": persona, "synthesized text": "é"}, ensure_ascii=False)
+
+
+def personas(path):
+    return [json.loads(line)["input persona"] for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_existing_results_are_only_discarded_with_overwrite(tmp_path):
     path = tmp_path / "out.jsonl"
-    path.write_text("old\n")
-    out, done = utils.open_output(path, resume=False, key="p")
+    path.write_text(record("a") + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="--resume"):
+        open_output(path)
+    assert personas(path) == ["a"]
+    out, done = open_output(path, "--overwrite")
     out.close()
     assert path.read_text() == "" and not done
 
 
-def test_resume_drops_an_incomplete_last_line_and_counts_duplicates(tmp_path):
+def test_resume_counts_duplicates_and_drops_an_interrupted_write(tmp_path):
     path = tmp_path / "out.jsonl"
-    path.write_text('{"p": "é"}\n{"p": "b"}\n{"p": "c', encoding="utf-8")
-    out, done = utils.open_output(path, resume=True, key="p")
+    path.write_text(record("a") + "\n" + record("b") + "\n" + record("c")[:-5], encoding="utf-8")
+    out, done = open_output(path, "--resume")
     with out:
-        todo = utils.skip_done([{"p": p} for p in ["é", "b", "b", "c"]], done, key="p")
-        for item in todo:
-            utils.write_record(out, item)
-    assert todo == [{"p": "b"}, {"p": "c"}]
-    assert [json.loads(line)["p"] for line in path.read_text(encoding="utf-8").splitlines()] == ["é", "b", "b", "c"]
+        todo = utils.skip_done(["a", "b", "b", "c"], done)
+        for persona in todo:
+            out.write(record(persona) + "\n")
+    assert todo == ["b", "c"]
+    assert personas(path) == ["a", "b", "b", "c"]
 
 
-def test_resume_refuses_a_foreign_file_without_changing_it(tmp_path):
+def test_resume_keeps_a_complete_last_record_without_newline(tmp_path):
     path = tmp_path / "out.jsonl"
-    path.write_text('{"p": "a"}\nnot json\n')
-    with pytest.raises(ValueError, match="line 2"):
-        utils.open_output(path, resume=True, key="p")
-    assert path.read_text() == '{"p": "a"}\nnot json\n'
+    path.write_text(record("a"), encoding="utf-8")
+    out, done = open_output(path, "--resume")
+    with out:
+        out.write(record("b") + "\n")
+    assert done == {"a": 1}
+    assert personas(path) == ["a", "b"]
+
+
+@pytest.mark.parametrize("content", [
+    record("a") + "\nnot json\n",
+    '{"some": "other file"}',  # valid JSON without a final newline
+    "not json",
+    record("a", template="npc") + "\n",
+])
+def test_resume_refuses_other_files_without_changing_them(tmp_path, content):
+    path = tmp_path / "out.jsonl"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit, match="Cannot resume: line"):
+        open_output(path, "--resume")
+    assert path.read_text(encoding="utf-8") == content
+
+
+def test_half_an_emoji_is_saved(tmp_path):
+    path = tmp_path / "out.jsonl"
+    out, _ = open_output(path)
+    with out:
+        utils.write_record(out, {"text": "é \ud83d"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"text": "é \ud83d"}
