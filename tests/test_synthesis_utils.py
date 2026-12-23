@@ -97,6 +97,8 @@ def test_resume_keeps_a_complete_last_record_without_newline(tmp_path):
 @pytest.mark.parametrize("content", [
     record("a") + "\nnot json\n",
     '{"some": "other file"}',  # valid JSON without a final newline
+    '{"user_prompt": "hand-made", "answer": "my data"}',
+    "{",
     "not json",
     record("a", template="npc") + "\n",
 ])
@@ -106,6 +108,19 @@ def test_resume_refuses_other_files_without_changing_them(tmp_path, content):
     with pytest.raises(SystemExit, match="Cannot resume: line"):
         open_output(path, "--resume")
     assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("flag", ["--resume", "--overwrite"])
+def test_a_file_in_use_by_another_run_is_left_alone(tmp_path, flag):
+    path = tmp_path / "out.jsonl"
+    first, _ = open_output(path)
+    with first:
+        first.write(record("a") + "\n")
+        with pytest.raises(SystemExit, match="Another run"):
+            open_output(path, flag)
+        first.write(record("b") + "\n")
+    assert personas(path) == ["a", "b"]
+    open_output(path, "--resume")[0].close()  # the lock ends with the run
 
 
 def test_half_an_emoji_is_saved(tmp_path):
